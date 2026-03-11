@@ -5,10 +5,12 @@ A simple Retrieval-Augmented Generation demo with **FastAPI backend** and **Reac
 ## Features
 
 - **Local LLM**: Uses Ollama for running language models locally
-- **Vector Embeddings**: In-memory vector store with embeddings
+- **LlamaIndex RAG Pipeline**: Intelligent chunking, dense embeddings, and vector retrieval
+- **Hybrid Search**: Combines dense vector (cosine) + sparse BM25 via Reciprocal Rank Fusion for better recall
+- **Reranking**: Cross-encoder (`cross-encoder/ms-marco-MiniLM-L-2-v2`) reranks retrieved chunks for higher precision
 - **FastAPI Backend**: Modern, async Python API server with automatic docs
 - **React + TypeScript Frontend**: Type-safe interactive web UI
-- **Document Upload**: Upload and index documents for RAG
+- **Document Upload**: Upload and index `.txt` documents for RAG
 
 ## Prerequisites
 
@@ -53,9 +55,7 @@ Frontend will run on `http://localhost:3000`
 .
 ├── backend/              # FastAPI server (Python)
 │   ├── app.py           # Main FastAPI application
-│   ├── rag_engine.py    # RAG logic (chunking, retrieval, LLM)
-│   ├── embeddings.py    # Embedding generation
-│   ├── vector_store.py  # In-memory vector store
+│   ├── rag_engine.py    # LlamaIndex RAG pipeline (chunking, hybrid retrieval, reranking, LLM)
 │   └── requirements.txt
 ├── frontend/            # React + TypeScript UI
 │   ├── src/
@@ -64,8 +64,6 @@ Frontend will run on `http://localhost:3000`
 │   ├── tsconfig.json
 │   └── vite.config.ts   # Dev server (port 3000) + /api proxy → 8000
 ├── samples/             # Sample .txt documents for testing
-├── ARCHITECTURE.md      # Technical architecture & data flows
-├── CLAUDE.md            # AI assistant project reference
 └── README.md
 ```
 
@@ -87,27 +85,33 @@ All endpoints available at http://localhost:8000
 
 ## Configuration
 
-Edit `backend/rag_engine.py` `RAGEngine.__init__` to customise:
-- `llm_model` — Ollama model to use (default: `deepseek-r1`; alternatives: `mistral`, `llama3`, `phi3`)
-- `embedding_model` — HuggingFace Sentence Transformers model (default: `all-MiniLM-L6-v2`)
-- `top_k` — number of chunks retrieved per query (default: `3`)
-- `chunk_size` / `overlap` — text chunking parameters in `_chunk_text()`
+Edit `backend/.env` to customise (see `backend/.env.example` for all options):
+- `OLLAMA_MODEL` — Ollama model to use (default: `deepseek-r1`; alternatives: `mistral`, `llama3`, `phi3`)
+- `EMBEDDING_MODEL` — HuggingFace model for embeddings (default: `all-MiniLM-L6-v2`)
+- `TOP_K` — number of final chunks returned per query (default: `3`)
+- `USE_HYBRID` — `true` to enable hybrid BM25+vector search, `false` for dense-only (default: `true`)
+- `RERANK_MODEL` — cross-encoder model for reranking (default: `cross-encoder/ms-marco-MiniLM-L-2-v2`; set to empty string to disable)
+- `PORT` — backend server port (default: `8000`)
+
+LlamaIndex chunk size/overlap are set in `RAGEngine.__init__` in `rag_engine.py` via `SentenceSplitter(chunk_size=1000, chunk_overlap=100)`.
 
 ## Tech Stack
 
 **Backend:**
-- FastAPI - Modern async web framework
-- Pydantic - Data validation with type hints
-- Uvicorn - ASGI server
-- Sentence Transformers - Embeddings
-- Requests - HTTP client for Ollama
+- FastAPI — Modern async web framework
+- LlamaIndex — RAG pipeline orchestration (chunking, hybrid retrieval, reranking, response synthesis)
+- HuggingFace `all-MiniLM-L6-v2` — Dense sentence embeddings (384-dim, bi-encoder)
+- BM25 (`llama-index-retrievers-bm25`) — Sparse keyword retrieval leg of hybrid search
+- `cross-encoder/ms-marco-MiniLM-L-2-v2` — Cross-encoder reranker for precision improvement
+- Uvicorn — ASGI server
+- Pydantic — Data validation with type hints
 
 **Frontend:**
-- React 18.2 - UI framework
-- TypeScript - Type-safe JavaScript
-- Axios - HTTP client
-- CSS3 - Styling
+- React 18.2 — UI framework
+- TypeScript — Type-safe JavaScript
+- Axios — HTTP client
+- CSS3 — Styling
 
 **Infrastructure:**
-- Ollama - Local LLM runtime
-- In-memory vector store - Document indexing
+- Ollama — Local LLM runtime
+- LlamaIndex in-memory VectorStoreIndex — Document indexing

@@ -1,8 +1,10 @@
 fastapi>=0.104.1
 uvicorn[standard]>=0.24.0
-numpy>=1.26.0
-sentence-transformers>=2.7.0
-requests>=2.31.0
 python-dotenv>=1.0.0
 pydantic>=2.6.0
 python-multipart>=0.0.9
+requests>=2.31.0
+llama-index-core>=0.10.0
+llama-index-llms-ollama>=0.1.0
+llama-index-embeddings-huggingface>=0.1.0
+llama-index-retrievers-bm25>=0.1.0

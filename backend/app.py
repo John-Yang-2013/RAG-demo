@@ -26,9 +26,10 @@ import logging
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-# Silence verbose HF Hub / httpx request logs
+# Silence verbose third-party loggers
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
+logging.getLogger("llama_index").setLevel(logging.WARNING)
 
 rag_engine: RAGEngine | None = None
 
@@ -45,6 +46,8 @@ async def lifespan(app: FastAPI):
         llm_model=os.getenv("OLLAMA_MODEL", "deepseek-r1"),
         embedding_model=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
         top_k=int(os.getenv("TOP_K", "3")),
+        use_hybrid=os.getenv("USE_HYBRID", "true").lower() == "true",
+        rerank_model=os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-2-v2"),
     ))
     logger.info("RAG engine ready ✓")
     yield

@@ -19,8 +19,11 @@ A full-stack **Retrieval-Augmented Generation (RAG)** demo that:
 |---|---|
 | Frontend | React 18, TypeScript 5, Vite 5, Axios |
 | Backend | Python 3.12, FastAPI, Uvicorn |
-| Embeddings | `sentence-transformers` (`all-MiniLM-L6-v2`, 384-dim) |
-| Vector store | In-memory (`numpy` cosine similarity) |
+| RAG Framework | LlamaIndex (`llama-index-core`) |
+| Embeddings | `HuggingFaceEmbedding` (`all-MiniLM-L6-v2`, 384-dim, bi-encoder) |
+| Vector store | LlamaIndex `VectorStoreIndex` (in-memory) |
+| Hybrid search | `BM25Retriever` + `QueryFusionRetriever` (Reciprocal Rank Fusion) |
+| Reranker | `SentenceTransformerRerank` (`cross-encoder/ms-marco-MiniLM-L-2-v2`) |
 | LLM | Ollama (`deepseek-r1` by default — any local model works) |
 
 ---
@@ -31,12 +34,10 @@ A full-stack **Retrieval-Augmented Generation (RAG)** demo that:
 RAG-demo/
 ├── backend/
 │   ├── app.py            # FastAPI routes + CORS setup; reads .env via python-dotenv
-│   ├── rag_engine.py     # Orchestrator: chunking, embedding, retrieval, LLM call
-│   ├── embeddings.py     # EmbeddingGenerator (SentenceTransformer wrapper)
-│   ├── vector_store.py   # InMemoryVectorStore (cosine search, chunk management)
+│   ├── rag_engine.py     # LlamaIndex RAG pipeline: chunking, embedding, retrieval, LLM
 │   ├── requirements.txt
 │   ├── .env              # Local config (gitignored) — copy from .env.example
-│   └── .env.example      # Template: PORT, OLLAMA_*, EMBEDDING_MODEL, TOP_K
+│   └── .env.example      # Template: PORT, OLLAMA_*, EMBEDDING_MODEL, TOP_K, USE_HYBRID, RERANK_MODEL
 ├── frontend/
 │   ├── vite.config.ts    # Dev server on :3000, proxies /api → :8000
 │   ├── tsconfig.json     # TypeScript 5 strict mode, moduleResolution: bundler
@@ -120,33 +121,53 @@ All routes are served on `http://localhost:8000`.
 
 ### Environment Configuration (`backend/.env`)
 - `app.py` loads `backend/.env` at startup via `python-dotenv` (`load_dotenv()`)
-- All RAGEngine parameters (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `EMBEDDING_MODEL`, `TOP_K`) and the server `PORT` can be overridden without touching code
+- All RAGEngine parameters (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `EMBEDDING_MODEL`, `TOP_K`, `USE_HYBRID`, `RERANK_MODEL`) and the server `PORT` can be overridden without touching code
 - Frontend has no `.env` at runtime — the Vite dev proxy (`/api → http://localhost:8000`) handles all API routing
 
-### Text Chunking (`rag_engine.py :: _chunk_text`)
-- Each uploaded document is split into overlapping chunks (~1 000 chars, 100-char overlap)
-- Chunk boundaries prefer sentence endings (`.` + space) over hard character cuts
-- **Important**: after computing `next_start = end - overlap`, `start` is set to `next_start if next_start > start else end` — if the chunk was smaller than the overlap (e.g. because a sentence boundary was found very early in the window), the overlap is skipped entirely and `start` jumps past the chunk end. Without this guard, a sentence boundary near `start` would make `end - overlap ≤ start`, causing an infinite loop or hundreds of tiny micro-chunks.
-- Every chunk is embedded independently and stored with `{doc_id, filename, chunk_index}` metadata
-- `doc_id` is a UUID assigned per upload (shared across all chunks of one file)
-- All chunks from one document are embedded in a **single batch** call (`embed_batch`) — one model forward-pass for efficiency
+### Text Chunking (`rag_engine.py` — LlamaIndex `SentenceSplitter`)
+- LlamaIndex's `SentenceSplitter` handles all chunking automatically — no hand-written loop needed
+- Configured with `chunk_size=1000`, `chunk_overlap=100` in `RAGEngine.__init__`
+- Breaks text at sentence boundaries before falling back to character limits
+- Every chunk (node) is stored in the `VectorStoreIndex` with `{doc_id, filename}` metadata
+- `doc_id` is a UUID assigned per upload (shared across all nodes of one file) and used as the LlamaIndex `ref_doc_id`
+- LlamaIndex embeds all nodes in a single `index.insert(document)` call — one model forward-pass per document
 
-### Vector Store (`vector_store.py`)
-- Pure in-memory: `dict[chunk_id → {text, metadata}]` + `dict[chunk_id → np.float32 embedding]`
-- Similarity search = cosine similarity over all stored embeddings (brute-force, fine for demos)
-- `delete_by_doc_id(doc_id)` removes all chunks for a logical document
-- `list_documents()` groups chunks by `doc_id` and returns one entry per uploaded file
+### Vector Store (`rag_engine.py` — LlamaIndex `VectorStoreIndex`)
+- `VectorStoreIndex([])` creates a pure in-memory index (no external DB)
+- `index.insert(document)` parses, embeds, and stores all nodes atomically
+- `index.delete_ref_doc(doc_id)` removes all nodes belonging to a logical document
+- `index.ref_doc_info` maps each `doc_id` → `RefDocInfo(node_ids=[...])` for chunk counting
+- The dense vector leg uses `index.as_retriever(similarity_top_k=N)` for cosine similarity search
 
-### LLM Integration (`rag_engine.py :: _generate_answer`)
-- Calls Ollama REST API (`POST /api/generate`, `stream: false`)
-- Builds a simple prompt: system instruction → retrieved context → user question
+### Hybrid Search (`rag_engine.py` — `BM25Retriever` + `QueryFusionRetriever`)
+- Enabled by default; controlled by `USE_HYBRID` env var
+- **Two retrieval legs** run in parallel per query:
+  - *Dense*: `VectorStoreIndex` cosine similarity over HuggingFace embeddings
+  - *Sparse*: `BM25Retriever` keyword match over the same nodes (term frequency based)
+- `BM25Retriever.from_defaults(nodes=all_nodes, similarity_top_k=top_k*2)` is rebuilt from `index.docstore.docs` on every query — always in sync with the live index
+- `QueryFusionRetriever(mode="reciprocal_rerank", num_queries=1)` merges both ranked lists using **Reciprocal Rank Fusion** (RRF); `num_queries=1` skips LLM-based query expansion to avoid extra Ollama calls
+- Each leg fetches `top_k * 2` candidates; RRF narrows to `top_k * 2` merged candidates before the reranker
+- Hybrid outperforms dense-only when queries contain rare keywords or exact terms not captured well by embeddings
+
+### Reranking (`rag_engine.py` — `SentenceTransformerRerank`)
+- Controlled by `RERANK_MODEL` env var (empty string disables it)
+- Default model: `cross-encoder/ms-marco-MiniLM-L-2-v2` (~80 MB, no API key needed)
+- A **cross-encoder** scores each (query, chunk) pair jointly — more accurate than bi-encoder cosine similarity
+- Applied as a LlamaIndex `node_postprocessor` after retrieval, before response synthesis
+- Reranks the `top_k * 2` fusion candidates down to the final `top_k` nodes
+- Pattern: retrieve wider (`top_k*2`) → rerank → synthesize with top `top_k` — avoids missing relevant chunks while keeping the LLM prompt concise
+
+### LLM Integration (`rag_engine.py` — LlamaIndex `Ollama` + `compact` synthesizer)
+- `Settings.llm = Ollama(model=..., base_url=..., request_timeout=60.0)`
+- `RetrieverQueryEngine.from_args(retriever=..., node_postprocessors=[reranker], response_mode="compact")` wires the hybrid retriever + reranker + synthesizer together
+- The compact synthesizer trims and combines the final top-k chunks to fit the context window, then calls Ollama once
 - Default model: `deepseek-r1` (override via `OLLAMA_MODEL` in `.env`)
-- Timeout: 60 s
+- `get_available_models()` still uses a raw `requests.get` to `/api/tags` — LlamaIndex's Ollama integration does not expose model listing
 
-### macOS Stability (`backend/app.py`, `backend/embeddings.py`)
+### macOS Stability (`backend/app.py`, `backend/rag_engine.py`)
 - `TOKENIZERS_PARALLELISM=false` — must be set **before any import** (first line of `app.py`) to prevent HuggingFace tokenizers from forking worker processes, which causes semaphore leaks and SIGKILL (exit 137) on macOS
 - `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` — set in `app.py` before imports and in `backend/.env` to limit OpenMP/MKL thread spawning when `model.encode()` is called from a `run_in_executor` worker thread
-- `torch.set_num_threads(1)` — called at module import time in `embeddings.py` as an additional safeguard against PyTorch internal thread pool issues
+- `torch.set_num_threads(1)` — called at module import time in `rag_engine.py` as an additional safeguard against PyTorch internal thread pool issues
 - RAGEngine is initialised inside the FastAPI `lifespan` context manager using `await loop.run_in_executor(None, lambda: RAGEngine(...))` so the event loop starts before any heavy loading begins
 - CPU-bound `add_document()` and `query()` calls are dispatched with `await loop.run_in_executor(None, ...)` so the event loop stays free during embedding and LLM calls
 
@@ -173,9 +194,11 @@ EMBEDDING_MODEL=all-MiniLM-L6-v2  # any SentenceTransformer model
 
 ### Tuning retrieval
 ```
-TOP_K=3            # chunks returned per query
+TOP_K=3            # final chunks returned per query (reranker narrows to this)
+USE_HYBRID=true    # false = dense-only (faster, less recall)
+RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-2-v2  # empty = disable reranking
 ```
-Chunk size / overlap are parameters in `_chunk_text()` (rag_engine.py).
+Chunk size / overlap are `SentenceSplitter` parameters in `RAGEngine.__init__` (`rag_engine.py`).
 
 ### Changing the server port
 ```
@@ -191,7 +214,6 @@ Also update the proxy target in `frontend/vite.config.ts`.
 - **`.txt` files only**: no PDF, Markdown, or DOCX support
 - **Single-user**: no auth, no multi-tenancy
 - **No streaming**: LLM response is returned all at once
-- **Brute-force search**: `O(n)` over all chunks — use FAISS/Chroma for production
 
 ---
 
@@ -199,8 +221,10 @@ Also update the proxy target in `frontend/vite.config.ts`.
 
 | Package | Why / Notes |
 |---|---|
-| `numpy>=1.26.0` | Python 3.12 requires ≥1.26 (1.24.x has no 3.12 wheels) |
-| `sentence-transformers>=2.7.0` | Stable API for Python 3.12; downloads HF model on first run |
+| `llama-index-core>=0.10.0` | Core RAG framework: VectorStoreIndex, SentenceSplitter, query engine, response synthesis, SentenceTransformerRerank, QueryFusionRetriever |
+| `llama-index-llms-ollama>=0.1.0` | LlamaIndex Ollama LLM integration |
+| `llama-index-embeddings-huggingface>=0.1.0` | LlamaIndex HuggingFace bi-encoder embeddings; pulls in `sentence-transformers` and `torch` transitively |
+| `llama-index-retrievers-bm25>=0.1.0` | BM25 sparse retriever for the keyword leg of hybrid search; pulls in `bm25s` and `PyStemmer` |
 | `uvicorn[standard]>=0.24.0` | `[standard]` adds `websockets` + `httptools` for full async |
 | `pydantic>=2.6.0` | FastAPI 0.104+ uses Pydantic v2 internally |
 | `python-multipart>=0.0.9` | Required for `UploadFile` form parsing in FastAPI |
@@ -240,22 +264,22 @@ curl http://localhost:11434/api/tags | python -m json.tool
 │    Auto-documented: /docs, /redoc                   │
 ├──────────────────────────────────────────────────────┤
 │  ┌──────────────────────────────────────────────┐  │
-│  │         RAG Engine (Orchestrator)            │  │
+│  │         RAG Engine (LlamaIndex)              │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    Embedding Generator                 │ │  │
-│  │  │  (Sentence Transformers)               │ │  │
-│  │  │  Converts text to 384-dim vectors      │ │  │
+│  │  │    HuggingFaceEmbedding                │ │  │
+│  │  │  (all-MiniLM-L6-v2, 384-dim)          │ │  │
+│  │  │  Converts text to dense vectors        │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    Vector Store (In-Memory)            │ │  │
-│  │  │  Stores embeddings + document text     │ │  │
+│  │  │    VectorStoreIndex (In-Memory)        │ │  │
+│  │  │  SentenceSplitter + cosine retrieval   │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    LLM Interface (Ollama API)          │ │  │
-│  │  │  Sends queries to local model          │ │  │
+│  │  │    Ollama LLM (via LlamaIndex)         │ │  │
+│  │  │  Compact response synthesizer          │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  └──────────────────────────────────────────────┘  │
 └──────────────────────┬──────────────────────────────┘
@@ -279,10 +303,12 @@ curl http://localhost:11434/api/tags | python -m json.tool
 User uploads .txt file
     → Frontend POST /api/upload
     → RAGEngine.add_document()
-    → _chunk_text()  (~1000 char chunks, 100 char overlap, sentence-boundary aware)
-    → EmbeddingGenerator.embed_batch(all_chunks)  ← single model forward-pass
-    → InMemoryVectorStore.add() per chunk  {doc_id, filename, chunk_index}
-    → Returns logical doc_id (UUID shared by all chunks)
+    → LlamaIndex Document(text, metadata={filename, doc_id}, id_=doc_id)
+    → index.insert(document)
+        → SentenceSplitter  (~1000 char chunks, 100 char overlap, sentence-boundary aware)
+        → HuggingFaceEmbedding.embed_batch(all_chunks)  ← single model forward-pass
+        → VectorStoreIndex stores all nodes with ref_doc_id=doc_id
+    → Returns logical doc_id (UUID used as LlamaIndex ref_doc_id)
 ```
 
 **Query**
@@ -290,10 +316,19 @@ User uploads .txt file
 User types question
     → Frontend POST /api/query
     → RAGEngine.query()
-    → EmbeddingGenerator.embed_text(question)
-    → InMemoryVectorStore.search()  cosine similarity → top_k chunks
-    → Build prompt: system + retrieved chunks + question
-    → Ollama POST /api/generate  (stream: false, timeout: 60s)
+    → HuggingFaceEmbedding.embed_text(question)
+    ┌─ Dense leg ────────────────────────────────────────────────────────┐
+    │  VectorStoreIndex cosine similarity search  → top_k*2 nodes       │
+    └────────────────────────────────────────────────────────────────────┘
+    ┌─ Sparse leg (USE_HYBRID=true) ─────────────────────────────────────┐
+    │  BM25Retriever keyword search over all nodes  → top_k*2 nodes     │
+    └────────────────────────────────────────────────────────────────────┘
+        ↓ QueryFusionRetriever (Reciprocal Rank Fusion)
+        merged/reordered top_k*2 candidates
+        ↓ SentenceTransformerRerank cross-encoder (RERANK_MODEL set)
+        final top_k nodes, precision-scored
+    → LlamaIndex compact synthesizer: stuff chunks into prompt
+    → Ollama LLM generates answer
     → Return {answer, sources[{filename, similarity, preview}]}
 ```
 
@@ -302,9 +337,7 @@ User types question
 | File | Responsibility |
 |---|---|
 | `app.py` | FastAPI app, CORS, route handlers, dotenv loading |
-| `rag_engine.py` | Orchestration: chunking, embedding dispatch, retrieval, LLM call |
-| `embeddings.py` | `EmbeddingGenerator` — wraps SentenceTransformer, `embed_text()`, `embed_batch()` |
-| `vector_store.py` | `InMemoryVectorStore` — cosine search, `delete_by_doc_id()`, `list_documents()` |
+| `rag_engine.py` | LlamaIndex RAG pipeline: `VectorStoreIndex`, `SentenceSplitter`, `HuggingFaceEmbedding`, `BM25Retriever`, `QueryFusionRetriever`, `SentenceTransformerRerank`, `Ollama` |
 
 ### Frontend Components
 
@@ -320,16 +353,18 @@ User types question
 
 ## Performance Notes
 
-- **First startup**: ~5 s to download + load the embedding model (~100 MB)
-- **Subsequent embeds**: ~100 ms per chunk
+- **First startup**: ~5–10 s to load the embedding model (~100 MB) and initialise LlamaIndex; cross-encoder reranker model (~80 MB) loads on first query
+- **Upload (embed + index)**: ~100–500 ms per document (all chunks in one `index.insert` call)
 - **Query embedding**: ~50 ms
-- **Cosine search**: O(n) — fine up to ~10k chunks; use FAISS/Chroma for production
+- **BM25 index rebuild**: negligible — `BM25Retriever.from_defaults` over in-memory nodes is O(n) and fast at demo scale
+- **Reranker latency**: ~50–200 ms per query (cross-encoder scores `top_k*2` pairs); disable with `RERANK_MODEL=` if speed is critical
+- **Retrieval**: O(n) cosine similarity over nodes — fine up to ~10k chunks; swap to `ChromaVectorStore` or `FaissVectorStore` for production
+- **LLM generation**: depends on Ollama model and hardware (typically 1–30 s)
 
 ## Future Improvements
 
-- Persistent vector store (SQLite / Chroma / Pinecone)
-- Streaming LLM responses
-- PDF / Markdown / DOCX ingestion
+- Persistent vector store (swap to `ChromaVectorStore`, `FaissVectorStore`, or `PineconeVectorStore` in LlamaIndex)
+- Streaming LLM responses (LlamaIndex supports async streaming query engines)
+- PDF / Markdown / DOCX ingestion (LlamaIndex `SimpleDirectoryReader` supports 40+ formats)
 - Multi-user with auth
-- Hybrid search (semantic + keyword BM25)
 - Docker deployment

@@ -64,8 +64,8 @@ The app opens at http://localhost:3000
 
 - Upload your own `.txt` documents
 - Try different questions
-- Read `ARCHITECTURE.md` for technical details
-- See `CLAUDE.md` for AI-assistant project reference
+- Read `.github/copilot-instructions.md` for technical architecture details
+- Change `OLLAMA_MODEL` in `backend/.env` to try different LLMs
 
 ## Troubleshooting
 
