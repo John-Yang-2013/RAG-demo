@@ -29,7 +29,10 @@ logger = logging.getLogger(__name__)
 # Silence verbose third-party loggers
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
-logging.getLogger("llama_index").setLevel(logging.WARNING)
+logging.getLogger("langchain").setLevel(logging.WARNING)
+logging.getLogger("langchain_core").setLevel(logging.WARNING)
+logging.getLogger("langchain_community").setLevel(logging.WARNING)
+logging.getLogger("langchain_classic").setLevel(logging.WARNING)
 
 rag_engine: RAGEngine | None = None
 
@@ -160,7 +163,7 @@ async def query(request: QueryRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error querying: {e}")
+        logger.exception(f"Error querying: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/documents", response_model=DocumentListResponse)

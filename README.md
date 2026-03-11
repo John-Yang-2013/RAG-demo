@@ -5,8 +5,8 @@ A simple Retrieval-Augmented Generation demo with **FastAPI backend** and **Reac
 ## Features
 
 - **Local LLM**: Uses Ollama for running language models locally
-- **LlamaIndex RAG Pipeline**: Intelligent chunking, dense embeddings, and vector retrieval
-- **Hybrid Search**: Combines dense vector (cosine) + sparse BM25 via Reciprocal Rank Fusion for better recall
+- **LangChain 1.x RAG Pipeline**: Intelligent chunking, dense embeddings, and vector retrieval
+- **Hybrid Search**: Combines dense vector (cosine) + sparse BM25 via `EnsembleRetriever` for better recall
 - **Reranking**: Cross-encoder (`cross-encoder/ms-marco-MiniLM-L-2-v2`) reranks retrieved chunks for higher precision
 - **FastAPI Backend**: Modern, async Python API server with automatic docs
 - **React + TypeScript Frontend**: Type-safe interactive web UI
@@ -55,7 +55,7 @@ Frontend will run on `http://localhost:3000`
 .
 ├── backend/              # FastAPI server (Python)
 │   ├── app.py           # Main FastAPI application
-│   ├── rag_engine.py    # LlamaIndex RAG pipeline (chunking, hybrid retrieval, reranking, LLM)
+│   ├── rag_engine.py    # LangChain RAG pipeline (chunking, hybrid retrieval, reranking, LLM)
 │   └── requirements.txt
 ├── frontend/            # React + TypeScript UI
 │   ├── src/
@@ -93,16 +93,19 @@ Edit `backend/.env` to customise (see `backend/.env.example` for all options):
 - `RERANK_MODEL` — cross-encoder model for reranking (default: `cross-encoder/ms-marco-MiniLM-L-2-v2`; set to empty string to disable)
 - `PORT` — backend server port (default: `8000`)
 
-LlamaIndex chunk size/overlap are set in `RAGEngine.__init__` in `rag_engine.py` via `SentenceSplitter(chunk_size=1000, chunk_overlap=100)`.
+Chunk size/overlap are set in `RAGEngine.__init__` in `rag_engine.py` via `RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)`.
 
 ## Tech Stack
 
 **Backend:**
 - FastAPI — Modern async web framework
-- LlamaIndex — RAG pipeline orchestration (chunking, hybrid retrieval, reranking, response synthesis)
-- HuggingFace `all-MiniLM-L6-v2` — Dense sentence embeddings (384-dim, bi-encoder)
-- BM25 (`llama-index-retrievers-bm25`) — Sparse keyword retrieval leg of hybrid search
-- `cross-encoder/ms-marco-MiniLM-L-2-v2` — Cross-encoder reranker for precision improvement
+- LangChain 1.x — RAG pipeline orchestration (`langchain`, `langchain-classic`, `langchain-core`, `langchain-community`)
+- `langchain-huggingface` + `all-MiniLM-L6-v2` — Dense sentence embeddings (384-dim, bi-encoder, normalized)
+- `langchain-community` `BM25Retriever` + `langchain-classic` `EnsembleRetriever` — Hybrid BM25+vector search
+- `langchain-classic` `CrossEncoderReranker` + `cross-encoder/ms-marco-MiniLM-L-2-v2` — Cross-encoder reranker
+- `langchain-ollama` `ChatOllama` — Local LLM integration
+- `langchain-core` `InMemoryVectorStore` — In-memory vector store
+- `langchain-text-splitters` `RecursiveCharacterTextSplitter` — Sentence-aware text chunking
 - Uvicorn — ASGI server
 - Pydantic — Data validation with type hints
 
@@ -114,4 +117,4 @@ LlamaIndex chunk size/overlap are set in `RAGEngine.__init__` in `rag_engine.py`
 
 **Infrastructure:**
 - Ollama — Local LLM runtime
-- LlamaIndex in-memory VectorStoreIndex — Document indexing
+- LangChain `InMemoryVectorStore` — In-memory document index
