@@ -2,39 +2,50 @@ import logging
 import uuid
 import requests
 import torch
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 # Prevent PyTorch from spawning multiple threads when called from a
 # run_in_executor thread -- avoids deadlocks on macOS.
 torch.set_num_threads(1)
 
-from llama_index.core import VectorStoreIndex, Document, Settings
-from llama_index.core.node_parser import SentenceSplitter
-from llama_index.core.query_engine import RetrieverQueryEngine
-from llama_index.core.retrievers import QueryFusionRetriever
-from llama_index.core.postprocessor import SentenceTransformerRerank
-from llama_index.llms.ollama import Ollama
-from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.retrievers.bm25 import BM25Retriever
+# LangChain 1.x package layout:
+#   langchain_core      — core abstractions (Documents, prompts, vectorstores, runnables)
+#   langchain_huggingface — HuggingFace embedding integration
+#   langchain_ollama    — Ollama LLM integration
+#   langchain_community — community retrievers (BM25)
+#   langchain_classic   — classic chain patterns (EnsembleRetriever, rerankers, chains)
+#   langchain_text_splitters — text splitting utilities
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_ollama import ChatOllama
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.retrievers.bm25 import BM25Retriever
+from langchain_classic.retrievers.ensemble import EnsembleRetriever
+from langchain_classic.retrievers.contextual_compression import ContextualCompressionRetriever
+from langchain_classic.retrievers.document_compressors.cross_encoder_rerank import CrossEncoderReranker
+from langchain_classic.chains.combine_documents.stuff import create_stuff_documents_chain
 
 logger = logging.getLogger(__name__)
 
-# Silence LlamaIndex's verbose internal loggers
-logging.getLogger("llama_index").setLevel(logging.WARNING)
-logging.getLogger("llama_index.core.indices").setLevel(logging.WARNING)
+# Silence verbose third-party loggers
+for _log in ("langchain", "langchain_core", "langchain_community", "langchain_classic"):
+    logging.getLogger(_log).setLevel(logging.WARNING)
 
 
 class RAGEngine:
-    """RAG Engine powered by LlamaIndex.
+    """RAG Engine powered by LangChain 1.x.
 
-    Uses:
-    - LlamaIndex VectorStoreIndex (in-memory) for chunk storage and dense retrieval
-    - HuggingFaceEmbedding (all-MiniLM-L6-v2) for dense embeddings
-    - BM25Retriever for sparse keyword retrieval
-    - QueryFusionRetriever (Reciprocal Rank Fusion) for hybrid search
-    - SentenceTransformerRerank (cross-encoder) for result reranking
-    - SentenceSplitter for intelligent text chunking
-    - Ollama as the local LLM backend
+    Pipeline:
+    - RecursiveCharacterTextSplitter  — sentence-aware chunking (1 000 chars, 100 overlap)
+    - HuggingFaceEmbeddings           — dense bi-encoder (all-MiniLM-L6-v2, 384-dim)
+    - InMemoryVectorStore             — in-memory dense vector store
+    - BM25Retriever                   — sparse keyword retrieval leg
+    - EnsembleRetriever               — hybrid = dense + BM25, weighted (0.5 / 0.5)
+    - CrossEncoderReranker            — cross-encoder precision pass (ms-marco-MiniLM-L-2-v2)
+    - ContextualCompressionRetriever  — wraps retriever + reranker into one interface
+    - create_stuff_documents_chain    — LCEL chain: context-stuffed prompt → ChatOllama
     """
 
     def __init__(
@@ -46,34 +57,56 @@ class RAGEngine:
         use_hybrid: bool = True,
         rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-2-v2",
     ):
-        self.ollama_url = ollama_base_url
-        self.llm_model = llm_model
         self.top_k = top_k
         self.use_hybrid = use_hybrid
-        # Empty string disables reranking
         self.rerank_model = rerank_model.strip() if rerank_model else ""
+        self.ollama_url = ollama_base_url
 
+        # --- Embeddings (bi-encoder, 384-dim, CPU) ---
         logger.info(f"Loading embedding model: {embedding_model}")
-        Settings.embed_model = HuggingFaceEmbedding(
+        self.embeddings = HuggingFaceEmbeddings(
             model_name=embedding_model,
-            device="cpu",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True},
         )
 
+        # --- Vector store (in-memory, no external DB) ---
+        self.vector_store = InMemoryVectorStore(embedding=self.embeddings)
+
+        # --- Text splitter ---
+        self.splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=100,
+            separators=["\n\n", "\n", ". ", " ", ""],
+        )
+
+        # --- LLM ---
         logger.info(f"Configuring LLM: {llm_model} via {ollama_base_url}")
-        Settings.llm = Ollama(
+        self.llm = ChatOllama(
             model=llm_model,
             base_url=ollama_base_url,
-            request_timeout=60.0,
+            timeout=60,
         )
 
-        # SentenceSplitter: ~1,000-char chunks with 100-char overlap, sentence-aware
-        Settings.node_parser = SentenceSplitter(chunk_size=1000, chunk_overlap=100)
+        # --- RAG prompt ---
+        self._prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                "You are a helpful assistant. Answer the user's question using "
+                "only the provided context. If the context does not contain "
+                "enough information, say so clearly.\n\nContext:\n{context}",
+            ),
+            ("human", "{input}"),
+        ])
 
-        # In-memory vector index -- no external DB required
-        self.index = VectorStoreIndex([])
+        # --- Cross-encoder reranker (lazy-loaded on first query) ---
+        self._cross_encoder_model = None
 
-        # Registry: doc_id -> {filename, full_text_length} for listings
+        # --- Document registry: doc_id → {filename, chunk_ids, full_text_length} ---
         self._docs: Dict[str, Dict] = {}
+
+        # --- All current chunks kept in sync for BM25 rebuild ---
+        self._all_chunks: List[Document] = []
 
         logger.info(
             f"RAGEngine ready | hybrid={'on' if use_hybrid else 'off'} | "
@@ -86,7 +119,7 @@ class RAGEngine:
     # ------------------------------------------------------------------
 
     def _check_ollama_connection(self) -> None:
-        """Verify Ollama is reachable at startup."""
+        """Warn at startup if Ollama is not reachable."""
         try:
             r = requests.get(f"{self.ollama_url}/api/tags", timeout=2)
             r.raise_for_status()
@@ -95,80 +128,105 @@ class RAGEngine:
             logger.warning(f"\u26a0 Ollama not responding: {e}")
             logger.warning(f"Make sure Ollama is running at {self.ollama_url}")
 
+    def _get_cross_encoder(self):
+        """Lazy-load the HuggingFace cross-encoder on first use."""
+        if self._cross_encoder_model is None and self.rerank_model:
+            from langchain_community.cross_encoders import HuggingFaceCrossEncoder
+            logger.info(f"Loading cross-encoder: {self.rerank_model}")
+            self._cross_encoder_model = HuggingFaceCrossEncoder(
+                model_name=self.rerank_model
+            )
+        return self._cross_encoder_model
+
     def _build_retriever(self):
-        """Build a retriever based on current config.
+        """Assemble the retriever chain based on current config.
 
-        - Pure vector (default): cosine similarity over the VectorStoreIndex.
-        - Hybrid: combines dense vector + sparse BM25 via Reciprocal Rank Fusion.
-          Candidate pool is top_k * 2 from each leg; RRF re-orders them before the
-          reranker (or final response synthesis) picks the top_k.
+        Retrieval strategy:
+        - hybrid=on : EnsembleRetriever merges dense vector + BM25 (weights 0.5/0.5).
+                      Each leg fetches top_k*2 candidates; the ensemble deduplicates
+                      and re-scores before the reranker (or synthesis) chooses top_k.
+        - hybrid=off: Plain VectorStoreRetriever (cosine similarity only).
+
+        Reranking (when rerank_model is set):
+        - CrossEncoderReranker scores every (query, chunk) pair jointly.
+        - ContextualCompressionRetriever wraps the base retriever + reranker into
+          a single Retriever interface, so the rest of the chain stays unchanged.
         """
-        candidate_k = self.top_k * 2  # wider net before reranking narrows it down
+        candidate_k = self.top_k * 2
 
-        vector_retriever = self.index.as_retriever(similarity_top_k=candidate_k)
-
-        if not self.use_hybrid:
-            return vector_retriever
-
-        # BM25 is rebuilt from the current docstore nodes on every query so it
-        # always reflects the latest indexed content.
-        all_nodes = list(self.index.docstore.docs.values())
-        if not all_nodes:
-            return vector_retriever
-
-        bm25_retriever = BM25Retriever.from_defaults(
-            nodes=all_nodes,
-            similarity_top_k=candidate_k,
+        vector_retriever = self.vector_store.as_retriever(
+            search_type="similarity",
+            search_kwargs={"k": candidate_k},
         )
 
-        return QueryFusionRetriever(
-            retrievers=[vector_retriever, bm25_retriever],
-            similarity_top_k=candidate_k,
-            # num_queries=1 means: use the original query as-is, no LLM-based
-            # query expansion (avoids an extra Ollama round-trip).
-            num_queries=1,
-            # Reciprocal Rank Fusion merges the two ranked lists.
-            mode="reciprocal_rerank",
-            verbose=False,
-        )
+        if self.use_hybrid and self._all_chunks:
+            bm25_retriever = BM25Retriever.from_documents(
+                self._all_chunks,
+                k=candidate_k,
+            )
+            base_retriever = EnsembleRetriever(
+                retrievers=[vector_retriever, bm25_retriever],
+                weights=[0.5, 0.5],
+            )
+        else:
+            base_retriever = vector_retriever
+
+        if self.rerank_model:
+            reranker = CrossEncoderReranker(
+                model=self._get_cross_encoder(),
+                top_n=self.top_k,
+            )
+            return ContextualCompressionRetriever(
+                base_compressor=reranker,
+                base_retriever=base_retriever,
+            )
+
+        return base_retriever
 
     # ------------------------------------------------------------------
     # Document management
     # ------------------------------------------------------------------
 
     def add_document(self, filename: str, content: str) -> str:
-        """Parse, embed, and index a document.
+        """Chunk, embed, and index a document.
 
-        LlamaIndex feeds the Document through SentenceSplitter -> HuggingFaceEmbedding
-        automatically, then stores all resulting nodes in the in-memory VectorStoreIndex.
+        RecursiveCharacterTextSplitter splits the text into overlapping chunks,
+        HuggingFaceEmbeddings encodes them, and InMemoryVectorStore stores
+        the resulting vectors. The chunk IDs returned by add_documents() are
+        tracked in _docs for deletion and BM25 rebuild.
 
         Args:
-            filename: Original file name (stored in node metadata).
+            filename: Original file name (stored in chunk metadata).
             content:  Full text content of the document.
 
         Returns:
-            Logical doc_id (UUID shared by all chunks of this document).
+            Logical doc_id (UUID shared across all chunks of this document).
         """
         doc_id = str(uuid.uuid4())
-        document = Document(
-            text=content,
-            metadata={"filename": filename, "doc_id": doc_id},
-            id_=doc_id,
+        chunks = self.splitter.create_documents(
+            texts=[content],
+            metadatas=[{"filename": filename, "doc_id": doc_id}],
         )
-        self.index.insert(document)
+        chunk_ids = self.vector_store.add_documents(chunks)
 
-        ref_info = self.index.ref_doc_info.get(doc_id)
-        chunk_count = len(ref_info.node_ids) if ref_info else 1
-        logger.info(f"Indexed '{filename}' -> {chunk_count} chunk(s), id={doc_id}")
+        # Tag each chunk with its store ID so it can be found during BM25 lookups
+        for chunk, cid in zip(chunks, chunk_ids):
+            chunk.metadata["_chunk_id"] = cid
 
+        self._all_chunks.extend(chunks)
         self._docs[doc_id] = {
             "filename": filename,
             "full_text_length": len(content),
+            "chunk_ids": chunk_ids,
         }
+        logger.info(f"Indexed '{filename}' \u2192 {len(chunks)} chunk(s), id={doc_id}")
         return doc_id
 
     def delete_document(self, doc_id: str) -> bool:
-        """Remove all chunks belonging to a logical document from the index.
+        """Remove all chunks belonging to a logical document.
+
+        Deletes from InMemoryVectorStore by chunk IDs and purges the
+        corresponding entries from _all_chunks (used by BM25).
 
         Args:
             doc_id: The document UUID returned by add_document.
@@ -178,41 +236,42 @@ class RAGEngine:
         """
         if doc_id not in self._docs:
             return False
-        self.index.delete_ref_doc(doc_id, delete_from_docstore=True)
+        chunk_ids = self._docs[doc_id]["chunk_ids"]
+        self.vector_store.delete(ids=chunk_ids)
+        self._all_chunks = [
+            c for c in self._all_chunks if c.metadata.get("doc_id") != doc_id
+        ]
         del self._docs[doc_id]
         logger.info(f"Deleted document {doc_id}")
         return True
 
     def list_documents(self) -> List[Dict]:
         """Return one summary entry per logical document."""
-        results = []
-        for doc_id, info in self._docs.items():
-            ref_info = self.index.ref_doc_info.get(doc_id)
-            chunk_count = len(ref_info.node_ids) if ref_info else 0
-            results.append({
+        return [
+            {
                 "id": doc_id,
                 "text": info["filename"],
                 "metadata": {"filename": info["filename"], "doc_id": doc_id},
                 "full_text_length": info["full_text_length"],
-                "chunk_count": chunk_count,
-            })
-        return results
+                "chunk_count": len(info["chunk_ids"]),
+            }
+            for doc_id, info in self._docs.items()
+        ]
 
     # ------------------------------------------------------------------
     # Querying
     # ------------------------------------------------------------------
 
     def query(self, query_text: str) -> Dict:
-        """Retrieve top-k relevant chunks and generate a grounded answer.
+        """Retrieve relevant chunks and generate a grounded answer.
 
-        Pipeline:
-        1. Embed the query with HuggingFaceEmbedding.
-        2a. [hybrid=on]  BM25 sparse retrieval  ─┐
-                                                   ├─ Reciprocal Rank Fusion → top_k*2 candidates
-        2b. [hybrid=on]  Dense vector retrieval  ─┘
-            [hybrid=off] Dense vector retrieval only
-        3. [reranker=on] SentenceTransformerRerank cross-encoder → top_k final nodes
-        4. LlamaIndex compact synthesizer stuffs chunks into a prompt → Ollama answer.
+        Full pipeline per query:
+        1. Build retriever (EnsembleRetriever or VectorStoreRetriever).
+        2. [reranker=on] ContextualCompressionRetriever applies CrossEncoderReranker,
+           reducing top_k*2 candidates to the final top_k.
+        3. Fetch cosine-similarity scores from the vector store for source display.
+        4. create_stuff_documents_chain (LCEL): formats docs into the prompt context
+           and invokes ChatOllama to generate the answer string.
 
         Args:
             query_text: The user's natural-language question.
@@ -231,35 +290,33 @@ class RAGEngine:
                 "error": "No documents",
             }
 
+        # Step 1 + 2: Retrieve and optionally rerank
         retriever = self._build_retriever()
+        retrieved_docs = retriever.invoke(query_text)
+        final_docs = retrieved_docs[:self.top_k]
 
-        node_postprocessors = []
-        if self.rerank_model:
-            node_postprocessors.append(
-                SentenceTransformerRerank(
-                    model=self.rerank_model,
-                    top_n=self.top_k,
-                )
-            )
-
-        query_engine = RetrieverQueryEngine.from_args(
-            retriever=retriever,
-            node_postprocessors=node_postprocessors,
-            response_mode="compact",
+        # Step 3: Gather vector similarity scores for source attribution display
+        # InMemoryVectorStore supports similarity_search_with_score (raw inner-product
+        # scores on normalized embeddings) but not similarity_search_with_relevance_scores
+        scored = self.vector_store.similarity_search_with_score(
+            query_text, k=self.top_k * 2
         )
-        response = query_engine.query(query_text)
+        score_map = {doc.page_content: float(score) for doc, score in scored}
+
+        # Step 4: Generate answer via LCEL chain
+        doc_chain = create_stuff_documents_chain(self.llm, self._prompt)
+        answer = doc_chain.invoke({"input": query_text, "context": final_docs})
 
         sources = [
             {
-                "doc_id": node.metadata.get("doc_id", ""),
-                "filename": node.metadata.get("filename", ""),
-                "similarity": round(float(node.score or 0.0), 3),
-                "preview": node.text[:300] + ("..." if len(node.text) > 300 else ""),
+                "doc_id": doc.metadata.get("doc_id", ""),
+                "filename": doc.metadata.get("filename", ""),
+                "similarity": round(score_map.get(doc.page_content, 0.0), 3),
+                "preview": doc.page_content[:300] + ("..." if len(doc.page_content) > 300 else ""),
             }
-            for node in response.source_nodes
+            for doc in final_docs
         ]
 
-        answer = str(response).strip()
         logger.info(f"Generated answer (length: {len(answer)})")
         return {"query": query_text, "answer": answer, "sources": sources}
 

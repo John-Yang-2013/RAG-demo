@@ -19,12 +19,12 @@ A full-stack **Retrieval-Augmented Generation (RAG)** demo that:
 |---|---|
 | Frontend | React 18, TypeScript 5, Vite 5, Axios |
 | Backend | Python 3.12, FastAPI, Uvicorn |
-| RAG Framework | LlamaIndex (`llama-index-core`) |
-| Embeddings | `HuggingFaceEmbedding` (`all-MiniLM-L6-v2`, 384-dim, bi-encoder) |
-| Vector store | LlamaIndex `VectorStoreIndex` (in-memory) |
-| Hybrid search | `BM25Retriever` + `QueryFusionRetriever` (Reciprocal Rank Fusion) |
-| Reranker | `SentenceTransformerRerank` (`cross-encoder/ms-marco-MiniLM-L-2-v2`) |
-| LLM | Ollama (`deepseek-r1` by default — any local model works) |
+| RAG Framework | LangChain 1.x (`langchain`, `langchain-classic`, `langchain-core`, `langchain-community`) |
+| Embeddings | `langchain-huggingface` `HuggingFaceEmbeddings` (`all-MiniLM-L6-v2`, 384-dim, bi-encoder, normalized) |
+| Vector store | `langchain-core` `InMemoryVectorStore` |
+| Hybrid search | `langchain-community` `BM25Retriever` + `langchain-classic` `EnsembleRetriever` (weighted fusion) |
+| Reranker | `langchain-classic` `CrossEncoderReranker` + `langchain-community` `HuggingFaceCrossEncoder` (`cross-encoder/ms-marco-MiniLM-L-2-v2`) |
+| LLM | Ollama (`deepseek-r1` by default via `langchain-ollama` `ChatOllama`) |
 
 ---
 
@@ -34,7 +34,7 @@ A full-stack **Retrieval-Augmented Generation (RAG)** demo that:
 RAG-demo/
 ├── backend/
 │   ├── app.py            # FastAPI routes + CORS setup; reads .env via python-dotenv
-│   ├── rag_engine.py     # LlamaIndex RAG pipeline: chunking, embedding, retrieval, LLM
+│   ├── rag_engine.py     # LangChain RAG pipeline: chunking, embedding, hybrid retrieval, reranking, LLM
 │   ├── requirements.txt
 │   ├── .env              # Local config (gitignored) — copy from .env.example
 │   └── .env.example      # Template: PORT, OLLAMA_*, EMBEDDING_MODEL, TOP_K, USE_HYBRID, RERANK_MODEL
@@ -124,52 +124,56 @@ All routes are served on `http://localhost:8000`.
 - All RAGEngine parameters (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `EMBEDDING_MODEL`, `TOP_K`, `USE_HYBRID`, `RERANK_MODEL`) and the server `PORT` can be overridden without touching code
 - Frontend has no `.env` at runtime — the Vite dev proxy (`/api → http://localhost:8000`) handles all API routing
 
-### Text Chunking (`rag_engine.py` — LlamaIndex `SentenceSplitter`)
-- LlamaIndex's `SentenceSplitter` handles all chunking automatically — no hand-written loop needed
-- Configured with `chunk_size=1000`, `chunk_overlap=100` in `RAGEngine.__init__`
-- Breaks text at sentence boundaries before falling back to character limits
-- Every chunk (node) is stored in the `VectorStoreIndex` with `{doc_id, filename}` metadata
-- `doc_id` is a UUID assigned per upload (shared across all nodes of one file) and used as the LlamaIndex `ref_doc_id`
-- LlamaIndex embeds all nodes in a single `index.insert(document)` call — one model forward-pass per document
+### Text Chunking (`rag_engine.py` — `RecursiveCharacterTextSplitter`)
+- `langchain-text-splitters` `RecursiveCharacterTextSplitter` handles all chunking — no hand-written loop needed
+- Configured with `chunk_size=1000`, `chunk_overlap=100`, `separators=["\n\n", "\n", ". ", " ", ""]` in `RAGEngine.__init__`
+- Tries to split at paragraph breaks, then newlines, then sentence endings, then words — always respects boundaries before hard character limits
+- Every chunk is a LangChain `Document` with `metadata={"filename": ..., "doc_id": ...}` plus a `_chunk_id` added after indexing
+- `doc_id` is a UUID assigned per upload, shared across all chunks of one file
+- `splitter.create_documents([content], metadatas=[{...}])` returns all chunks in one call; `vector_store.add_documents(chunks)` returns the list of assigned chunk IDs
 
-### Vector Store (`rag_engine.py` — LlamaIndex `VectorStoreIndex`)
-- `VectorStoreIndex([])` creates a pure in-memory index (no external DB)
-- `index.insert(document)` parses, embeds, and stores all nodes atomically
-- `index.delete_ref_doc(doc_id)` removes all nodes belonging to a logical document
-- `index.ref_doc_info` maps each `doc_id` → `RefDocInfo(node_ids=[...])` for chunk counting
-- The dense vector leg uses `index.as_retriever(similarity_top_k=N)` for cosine similarity search
+### Vector Store (`rag_engine.py` — `langchain-core` `InMemoryVectorStore`)
+- `InMemoryVectorStore(embedding=self.embeddings)` — pure in-memory store, no external DB
+- `vector_store.add_documents(chunks)` embeds and stores all chunks, returns a list of string chunk IDs
+- `vector_store.delete(ids=chunk_ids)` removes a document's chunks by their chunk IDs
+- `vector_store.as_retriever(search_type="similarity", search_kwargs={"k": N})` returns a cosine similarity retriever
+- `vector_store.similarity_search_with_score(query, k=N)` returns `(Document, float)` pairs; scores are inner-product similarity on normalized embeddings (0–1, higher = more similar)
+- **Note**: `similarity_search_with_relevance_scores` is **not** implemented by `InMemoryVectorStore` — always use `similarity_search_with_score` for score lookup
 
-### Hybrid Search (`rag_engine.py` — `BM25Retriever` + `QueryFusionRetriever`)
+### Hybrid Search (`rag_engine.py` — `BM25Retriever` + `EnsembleRetriever`)
 - Enabled by default; controlled by `USE_HYBRID` env var
-- **Two retrieval legs** run in parallel per query:
-  - *Dense*: `VectorStoreIndex` cosine similarity over HuggingFace embeddings
-  - *Sparse*: `BM25Retriever` keyword match over the same nodes (term frequency based)
-- `BM25Retriever.from_defaults(nodes=all_nodes, similarity_top_k=top_k*2)` is rebuilt from `index.docstore.docs` on every query — always in sync with the live index
-- `QueryFusionRetriever(mode="reciprocal_rerank", num_queries=1)` merges both ranked lists using **Reciprocal Rank Fusion** (RRF); `num_queries=1` skips LLM-based query expansion to avoid extra Ollama calls
-- Each leg fetches `top_k * 2` candidates; RRF narrows to `top_k * 2` merged candidates before the reranker
+- **Two retrieval legs** per query:
+  - *Dense*: `InMemoryVectorStore.as_retriever(search_type="similarity", k=top_k*2)` — cosine similarity
+  - *Sparse*: `langchain-community` `BM25Retriever.from_documents(self._all_chunks, k=top_k*2)` — BM25 keyword match (backed by `rank-bm25`)
+- `BM25Retriever` is rebuilt from `self._all_chunks` on every query — always in sync with live index after uploads/deletes
+- `langchain-classic` `EnsembleRetriever(retrievers=[vector_retriever, bm25_retriever], weights=[0.5, 0.5])` merges both ranked lists using **Reciprocal Rank Fusion** (RRF) with equal weights
+- Each leg fetches `top_k * 2` candidates; the ensemble narrows to `top_k * 2` merged candidates before the reranker
 - Hybrid outperforms dense-only when queries contain rare keywords or exact terms not captured well by embeddings
 
-### Reranking (`rag_engine.py` — `SentenceTransformerRerank`)
+### Reranking (`rag_engine.py` — `CrossEncoderReranker` + `ContextualCompressionRetriever`)
 - Controlled by `RERANK_MODEL` env var (empty string disables it)
 - Default model: `cross-encoder/ms-marco-MiniLM-L-2-v2` (~80 MB, no API key needed)
-- A **cross-encoder** scores each (query, chunk) pair jointly — more accurate than bi-encoder cosine similarity
-- Applied as a LlamaIndex `node_postprocessor` after retrieval, before response synthesis
-- Reranks the `top_k * 2` fusion candidates down to the final `top_k` nodes
+- A **cross-encoder** (`langchain-community` `HuggingFaceCrossEncoder`) scores each (query, chunk) pair jointly — more accurate than bi-encoder cosine similarity
+- `langchain-classic` `CrossEncoderReranker(model=cross_encoder, top_n=top_k)` wraps it as a LangChain document compressor
+- `langchain-classic` `ContextualCompressionRetriever(base_compressor=reranker, base_retriever=ensemble_retriever)` applies reranking transparently after ensemble retrieval
+- The cross-encoder model is **lazy-loaded** on first query and cached — avoids the ~80 MB cold-load at server startup
 - Pattern: retrieve wider (`top_k*2`) → rerank → synthesize with top `top_k` — avoids missing relevant chunks while keeping the LLM prompt concise
 
-### LLM Integration (`rag_engine.py` — LlamaIndex `Ollama` + `compact` synthesizer)
-- `Settings.llm = Ollama(model=..., base_url=..., request_timeout=60.0)`
-- `RetrieverQueryEngine.from_args(retriever=..., node_postprocessors=[reranker], response_mode="compact")` wires the hybrid retriever + reranker + synthesizer together
-- The compact synthesizer trims and combines the final top-k chunks to fit the context window, then calls Ollama once
+### LLM Integration (`rag_engine.py` — `langchain-ollama` `ChatOllama` + `create_stuff_documents_chain`)
+- `langchain-ollama` `ChatOllama(model=..., base_url=...)` — local Ollama integration, no API key needed
+- `langchain-classic` `create_stuff_documents_chain(self.llm, self._prompt)` builds a LangChain LCEL chain that stuffs context chunks into the prompt and calls the LLM once
+- Prompt template: `ChatPromptTemplate.from_messages([("system", "...{context}"), ("human", "{input}")])` — `{context}` receives the retrieved `Document` objects, `{input}` is the user query
+- `doc_chain.invoke({"input": query_text, "context": final_docs})` returns the LLM's string answer
+- The retrieval step (`.invoke()`) and the generation step (`doc_chain.invoke()`) are intentionally **separate** — this allows source attribution scoring (via `similarity_search_with_score`) between the two steps
 - Default model: `deepseek-r1` (override via `OLLAMA_MODEL` in `.env`)
-- `get_available_models()` still uses a raw `requests.get` to `/api/tags` — LlamaIndex's Ollama integration does not expose model listing
+- `get_available_models()` uses a raw `requests.get` to `/api/tags` — `langchain-ollama` does not expose model listing
 
 ### macOS Stability (`backend/app.py`, `backend/rag_engine.py`)
 - `TOKENIZERS_PARALLELISM=false` — must be set **before any import** (first line of `app.py`) to prevent HuggingFace tokenizers from forking worker processes, which causes semaphore leaks and SIGKILL (exit 137) on macOS
 - `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` — set in `app.py` before imports and in `backend/.env` to limit OpenMP/MKL thread spawning when `model.encode()` is called from a `run_in_executor` worker thread
 - `torch.set_num_threads(1)` — called at module import time in `rag_engine.py` as an additional safeguard against PyTorch internal thread pool issues
-- RAGEngine is initialised inside the FastAPI `lifespan` context manager using `await loop.run_in_executor(None, lambda: RAGEngine(...))` so the event loop starts before any heavy loading begins
-- CPU-bound `add_document()` and `query()` calls are dispatched with `await loop.run_in_executor(None, ...)` so the event loop stays free during embedding and LLM calls
+- `RAGEngine` is initialised inside the FastAPI `lifespan` context manager using `await loop.run_in_executor(None, lambda: RAGEngine(...))` so the event loop starts before any heavy loading begins
+- CPU-bound `add_document()` and `query()` calls are dispatched with `await loop.run_in_executor(None, ...)` so the event loop stays free during embedding and LLM calls (LangChain LCEL `.invoke()` is synchronous and runs cleanly in a thread pool executor)
 
 ### Frontend API Calls
 - Vite dev server proxies `/api/*` to `http://localhost:8000` (see `vite.config.ts`)
@@ -198,7 +202,7 @@ TOP_K=3            # final chunks returned per query (reranker narrows to this)
 USE_HYBRID=true    # false = dense-only (faster, less recall)
 RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-2-v2  # empty = disable reranking
 ```
-Chunk size / overlap are `SentenceSplitter` parameters in `RAGEngine.__init__` (`rag_engine.py`).
+Chunk size / overlap are `RecursiveCharacterTextSplitter` parameters in `RAGEngine.__init__` (`rag_engine.py`).
 
 ### Changing the server port
 ```
@@ -221,10 +225,14 @@ Also update the proxy target in `frontend/vite.config.ts`.
 
 | Package | Why / Notes |
 |---|---|
-| `llama-index-core>=0.10.0` | Core RAG framework: VectorStoreIndex, SentenceSplitter, query engine, response synthesis, SentenceTransformerRerank, QueryFusionRetriever |
-| `llama-index-llms-ollama>=0.1.0` | LlamaIndex Ollama LLM integration |
-| `llama-index-embeddings-huggingface>=0.1.0` | LlamaIndex HuggingFace bi-encoder embeddings; pulls in `sentence-transformers` and `torch` transitively |
-| `llama-index-retrievers-bm25>=0.1.0` | BM25 sparse retriever for the keyword leg of hybrid search; pulls in `bm25s` and `PyStemmer` |
+| `langchain>=1.0` | New agent architecture (1.x); also re-exports core LCEL primitives |
+| `langchain-classic>=1.0` | Classic LangChain patterns: `EnsembleRetriever`, `ContextualCompressionRetriever`, `CrossEncoderReranker`, `create_stuff_documents_chain` |
+| `langchain-core>=1.0` | Core abstractions: `Document`, `ChatPromptTemplate`, `InMemoryVectorStore`, runnable protocol |
+| `langchain-community>=0.4` | Community retrievers and tools: `BM25Retriever`, `HuggingFaceCrossEncoder` |
+| `langchain-huggingface>=0.1` | `HuggingFaceEmbeddings` — bi-encoder embeddings; pulls in `sentence-transformers` and `torch` transitively |
+| `langchain-ollama>=0.1` | `ChatOllama` — local Ollama LLM integration |
+| `langchain-text-splitters>=0.3` | `RecursiveCharacterTextSplitter` — text chunking with configurable separators |
+| `rank-bm25>=0.2.2` | BM25 algorithm backend for `langchain-community` `BM25Retriever` |
 | `uvicorn[standard]>=0.24.0` | `[standard]` adds `websockets` + `httptools` for full async |
 | `pydantic>=2.6.0` | FastAPI 0.104+ uses Pydantic v2 internally |
 | `python-multipart>=0.0.9` | Required for `UploadFile` form parsing in FastAPI |
@@ -264,22 +272,22 @@ curl http://localhost:11434/api/tags | python -m json.tool
 │    Auto-documented: /docs, /redoc                   │
 ├──────────────────────────────────────────────────────┤
 │  ┌──────────────────────────────────────────────┐  │
-│  │         RAG Engine (LlamaIndex)              │  │
+│  │       RAG Engine (LangChain 1.x)            │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    HuggingFaceEmbedding                │ │  │
+│  │  │    HuggingFaceEmbeddings               │ │  │
 │  │  │  (all-MiniLM-L6-v2, 384-dim)          │ │  │
 │  │  │  Converts text to dense vectors        │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    VectorStoreIndex (In-Memory)        │ │  │
-│  │  │  SentenceSplitter + cosine retrieval   │ │  │
+│  │  │    InMemoryVectorStore (LangChain)     │ │  │
+│  │  │  RecursiveCharacterTextSplitter chunks │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  │                                              │  │
 │  │  ┌────────────────────────────────────────┐ │  │
-│  │  │    Ollama LLM (via LlamaIndex)         │ │  │
-│  │  │  Compact response synthesizer          │ │  │
+│  │  │    ChatOllama (langchain-ollama)        │ │  │
+│  │  │  stuff_documents_chain synthesizer     │ │  │
 │  │  └────────────────────────────────────────┘ │  │
 │  └──────────────────────────────────────────────┘  │
 └──────────────────────┬──────────────────────────────┘
@@ -303,12 +311,13 @@ curl http://localhost:11434/api/tags | python -m json.tool
 User uploads .txt file
     → Frontend POST /api/upload
     → RAGEngine.add_document()
-    → LlamaIndex Document(text, metadata={filename, doc_id}, id_=doc_id)
-    → index.insert(document)
-        → SentenceSplitter  (~1000 char chunks, 100 char overlap, sentence-boundary aware)
-        → HuggingFaceEmbedding.embed_batch(all_chunks)  ← single model forward-pass
-        → VectorStoreIndex stores all nodes with ref_doc_id=doc_id
-    → Returns logical doc_id (UUID used as LlamaIndex ref_doc_id)
+    → RecursiveCharacterTextSplitter.create_documents([content], metadatas=[{filename, doc_id}])
+        → ~1000 char chunks, 100 char overlap, tries \n\n → \n → ". " → " " before hard splits
+    → InMemoryVectorStore.add_documents(chunks)
+        → HuggingFaceEmbeddings.embed_documents(all_chunk_texts) ← single batch forward-pass
+        → stores chunks with generated chunk IDs
+    → chunk IDs saved to self._docs[doc_id], chunks appended to self._all_chunks
+    → Returns logical doc_id (UUID)
 ```
 
 **Query**
@@ -316,18 +325,19 @@ User uploads .txt file
 User types question
     → Frontend POST /api/query
     → RAGEngine.query()
-    → HuggingFaceEmbedding.embed_text(question)
+    → HuggingFaceEmbeddings.embed_query(question)
     ┌─ Dense leg ────────────────────────────────────────────────────────┐
-    │  VectorStoreIndex cosine similarity search  → top_k*2 nodes       │
+    │  InMemoryVectorStore cosine similarity  → top_k*2 Documents       │
     └────────────────────────────────────────────────────────────────────┘
     ┌─ Sparse leg (USE_HYBRID=true) ─────────────────────────────────────┐
-    │  BM25Retriever keyword search over all nodes  → top_k*2 nodes     │
+    │  BM25Retriever over self._all_chunks    → top_k*2 Documents       │
     └────────────────────────────────────────────────────────────────────┘
-        ↓ QueryFusionRetriever (Reciprocal Rank Fusion)
+        ↓ EnsembleRetriever (Reciprocal Rank Fusion, weights 0.5/0.5)
         merged/reordered top_k*2 candidates
-        ↓ SentenceTransformerRerank cross-encoder (RERANK_MODEL set)
-        final top_k nodes, precision-scored
-    → LlamaIndex compact synthesizer: stuff chunks into prompt
+        ↓ CrossEncoderReranker via ContextualCompressionRetriever (RERANK_MODEL set)
+        final top_k Documents, precision-scored
+    → similarity_search_with_score() for source attribution scores
+    → create_stuff_documents_chain(ChatOllama, prompt).invoke({input, context})
     → Ollama LLM generates answer
     → Return {answer, sources[{filename, similarity, preview}]}
 ```
@@ -337,7 +347,7 @@ User types question
 | File | Responsibility |
 |---|---|
 | `app.py` | FastAPI app, CORS, route handlers, dotenv loading |
-| `rag_engine.py` | LlamaIndex RAG pipeline: `VectorStoreIndex`, `SentenceSplitter`, `HuggingFaceEmbedding`, `BM25Retriever`, `QueryFusionRetriever`, `SentenceTransformerRerank`, `Ollama` |
+| `rag_engine.py` | LangChain RAG pipeline: `InMemoryVectorStore`, `RecursiveCharacterTextSplitter`, `HuggingFaceEmbeddings`, `BM25Retriever`, `EnsembleRetriever`, `CrossEncoderReranker`, `ContextualCompressionRetriever`, `ChatOllama`, `create_stuff_documents_chain` |
 
 ### Frontend Components
 
@@ -353,18 +363,18 @@ User types question
 
 ## Performance Notes
 
-- **First startup**: ~5–10 s to load the embedding model (~100 MB) and initialise LlamaIndex; cross-encoder reranker model (~80 MB) loads on first query
-- **Upload (embed + index)**: ~100–500 ms per document (all chunks in one `index.insert` call)
+- **First startup**: ~5–10 s to load the `HuggingFaceEmbeddings` model (~100 MB); cross-encoder reranker (~80 MB) lazy-loads on first query
+- **Upload (embed + index)**: ~100–500 ms per document (`add_documents` embeds all chunks in one batch)
 - **Query embedding**: ~50 ms
-- **BM25 index rebuild**: negligible — `BM25Retriever.from_defaults` over in-memory nodes is O(n) and fast at demo scale
+- **BM25 index rebuild**: negligible — `BM25Retriever.from_documents` over `self._all_chunks` is O(n) and fast at demo scale
 - **Reranker latency**: ~50–200 ms per query (cross-encoder scores `top_k*2` pairs); disable with `RERANK_MODEL=` if speed is critical
-- **Retrieval**: O(n) cosine similarity over nodes — fine up to ~10k chunks; swap to `ChromaVectorStore` or `FaissVectorStore` for production
+- **Retrieval**: O(n) cosine similarity over vectors in `InMemoryVectorStore` — fine up to ~10k chunks; swap to a `Chroma`, `FAISS`, or `Pinecone` integration in LangChain for production
 - **LLM generation**: depends on Ollama model and hardware (typically 1–30 s)
 
 ## Future Improvements
 
-- Persistent vector store (swap to `ChromaVectorStore`, `FaissVectorStore`, or `PineconeVectorStore` in LlamaIndex)
-- Streaming LLM responses (LlamaIndex supports async streaming query engines)
-- PDF / Markdown / DOCX ingestion (LlamaIndex `SimpleDirectoryReader` supports 40+ formats)
+- Persistent vector store (swap `InMemoryVectorStore` with `Chroma`, `FAISS`, or `PineconeVectorStore` in LangChain)
+- Streaming LLM responses (LangChain LCEL supports `.stream()` and `.astream()` on any chain)
+- PDF / Markdown / DOCX ingestion (LangChain `document_loaders` supports 40+ formats via `langchain-community`)
 - Multi-user with auth
 - Docker deployment
